@@ -107,3 +107,7 @@ Moves are of the form `<turn>( <step>)+`
     where `<n|s|e|w|x>` is the direction the piece takes one step towards (`n` is towards the 8th rank, `s` is towards the 1st rank, `e` is towards the h-file, `w` is towards the a-file), or the fact that they're captured in the trap they're currently on (`x`) (listed after the step which causes it)
 
 The initial puzzle position is a space-separated list of the form `<piece-type><square-coordinate>`.
+
+## Using Sharp2015
+
+It uses the [Arimaa Engine Interface protocol](https://arimaa.janzert.com/aei/aei-protocol.html), started by running `sharp2015.exe aei`
