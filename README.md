@@ -4,7 +4,7 @@ A Python wrapper that uses [Sharp2015](https://github.com/lightvector/arimaashar
 
 ## Run the generator
 
-Use Python 3.9 or later. The build script below fetches the pinned Sharp2015 source and builds both `sharp2015` and `arimaa-verify` in the generator directory. It needs Git, Bash, and GCC, and runs on Linux or in Windows Subsystem for Linux (WSL).
+Use Python 3.9 or later. The build script below fetches the [Sharp2015 fork branch with the GCC build fixes](https://github.com/samtcifihi/arimaasharp/tree/modern-gcc-2026-11-29) and builds both `sharp2015` and `arimaa-verify` in the generator directory. It needs Git, Bash, and GCC, and runs on Linux or in Windows Subsystem for Linux (WSL).
 
 ### Windows setup
 
@@ -32,7 +32,7 @@ Open the generator directory in Windows File Explorer with `explorer.exe .`. Any
 
 ### Existing Sharp2015 installations
 
-If you already have a Sharp2015 executable with `analyze`, pass its path with `--sharp`. To build just the companion verifier, run `bash build-verifier.sh PATH_TO_ARIMAASHARP` against a Sharp source checkout. `build-tools.sh` uses Sharp revision `5f336a7d5e1e9ed289d73e06d514aaea31ebdb07`.
+If you already have a Sharp2015 executable with `analyze`, pass its path with `--sharp`. To build just the companion verifier, run `bash build-verifier.sh PATH_TO_ARIMAASHARP` against a Sharp source checkout.
 
 ### Input files
 

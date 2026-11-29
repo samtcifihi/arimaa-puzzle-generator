@@ -7,10 +7,8 @@ trap 'rm -rf -- "$work"' EXIT
 sharp="$work/arimaasharp"
 
 echo 'Fetching Sharp2015 source...'
-git clone --quiet https://github.com/lightvector/arimaasharp.git "$sharp"
-git -C "$sharp" checkout --quiet --detach 5f336a7d5e1e9ed289d73e06d514aaea31ebdb07
-# Apply modern GCC fixes in the temporary checkout.
-git -C "$sharp" apply "$project/sharp-build.patch"
+git clone --quiet --depth 1 --branch modern-gcc-2026-11-29 \
+    https://github.com/samtcifihi/arimaasharp.git "$sharp"
 
 echo 'Building Sharp2015...'
 "${CXX:-g++}" -std=c++11 -O3 -DNDEBUG -pthread \
