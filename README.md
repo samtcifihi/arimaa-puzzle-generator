@@ -4,15 +4,37 @@ A Python wrapper that uses [Sharp2015](https://github.com/lightvector/arimaashar
 
 ## Run the generator
 
-Use Python 3.9 or later and a Sharp2015 executable that supports `analyze`. Build the companion verifier from a checkout of the Sharp source. The build script uses GCC and a GNU-compatible linker. It can run on Linux or under WSL.
+Use Python 3.9 or later. The build script below fetches the pinned Sharp2015 source and builds both `sharp2015` and `arimaa-verify` in the generator directory. It needs Git, Bash, and GCC, and runs on Linux or in Windows Subsystem for Linux (WSL).
+
+### Windows setup
+
+If you don't already have Ubuntu in WSL, run `wsl --install -d Ubuntu` from an administrator PowerShell and restart if prompted. Open Ubuntu from the Start menu and complete its first-run setup. See [Microsoft's WSL installation guide](https://learn.microsoft.com/en-us/windows/wsl/install) for details.
+
+Run these commands in Ubuntu. On Ubuntu Linux, start here as well.
 
 ```sh
-git clone https://github.com/lightvector/arimaasharp.git
-git -C arimaasharp checkout 5f336a7d5e1e9ed289d73e06d514aaea31ebdb07
-bash build-verifier.sh arimaasharp
-python generate.py test-position_abstract-play.json --sharp ./sharp2015
-python generate.py test-game_abstract-play.json --sharp ./sharp2015
+sudo apt update
+sudo apt install -y git g++ python3
+cd ~
+git clone https://github.com/samtcifihi/arimaa-puzzle-generator.git
+cd arimaa-puzzle-generator
+bash build-tools.sh
+python3 generate.py test-position_abstract-play.json --target uwi2 --sharp ./sharp2015
 ```
+
+In WSL, use `/mnt/c/` to refer to files on your Windows `C:` drive. For example, if you downloaded a completed game record to Windows, run this from the same Ubuntu directory with your Windows username and filename:
+
+```sh
+python3 generate.py '/mnt/c/Users/YOUR_NAME/Downloads/test-game_abstract-play.json' --sharp ./sharp2015
+```
+
+Open the generator directory in Windows File Explorer with `explorer.exe .`. Any puzzles the generator verifies are saved in the `puzzles` subfolder by default.
+
+### Existing Sharp2015 installations
+
+If you already have a Sharp2015 executable with `analyze`, pass its path with `--sharp`. To build just the companion verifier, run `bash build-verifier.sh PATH_TO_ARIMAASHARP` against a Sharp source checkout. `build-tools.sh` uses Sharp revision `5f336a7d5e1e9ed289d73e06d514aaea31ebdb07`.
+
+### Input files
 
 The generator accepts two Abstract Play JSON formats.
 
