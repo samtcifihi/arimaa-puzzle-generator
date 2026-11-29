@@ -1,4 +1,4 @@
-# Arimaa Win Finder
+# Arimaa Puzzle Generator
 
 A wrapper using sharp2015.exe to generating puzzles.
 
