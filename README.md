@@ -13,9 +13,11 @@ bash build-verifier.sh arimaasharp
 python generate.py test-position_abstract-play.json --sharp ./sharp2015
 ```
 
-The input is a two-player Arimaa game-state export from the Abstract Play playground. The generator reads the last position in `stack`. It accepts live positions after setup, with standard, Endless Endgame, or free setup and standard material limits. Silver-to-move positions are reflected across the horizontal midline and have their colors swapped. Every puzzle starts with Gold to play and fresh repetition history. The included test file contains the final exported snapshot from Abstract Play game `3f0b3534-292e-45f9-a861-a28646e0603e`.
+The input is a two-player Arimaa game-state export from the Abstract Play playground. The generator reads the last position in `stack`. It accepts live positions after setup, with standard, Endless Endgame, or free setup and standard material limits. Silver-to-move positions are reflected across the horizontal midline and have their colors swapped. Every puzzle starts with Gold to play and fresh repetition history.
 
-The generator tries all three targets by default. Use `--target uwi2` to focus on one and repeat the flag to select several. `--search-time` limits each Sharp search. `--engine-timeout` and `--verify-time` are the per-process wall-clock cutoffs. `--target-time` and `--max-positions` limit the total work per target. Use `--seed` to vary the order in which edits are tried. For a sparse search, use `--sparse-seeds`. If the original position has no verified seed within budget, this mode tests boards retaining two or three original pieces in their original squares. It tries nearby groups first and looks for a board that already satisfies both uniqueness conditions.
+Pass `--game-id UUID` when the export omits the game UUID, or add a top-level `gid` field to the JSON. The source ply is the number of playing turns completed before the selected board, starting at zero for the board after setup. The two placement turns in standard and free setup do not count. For a trimmed export, supply `--source-ply N` or a top-level `ply` field. The included fixture records ply 12 of Abstract Play game `3f0b3534-292e-45f9-a861-a28646e0603e`.
+
+The generator tries all three targets by default. Use `--target uwi2` to focus on one and repeat the flag to select several. `--search-time` limits each Sharp search. `--engine-timeout` and `--verify-time` are the per-process wall-clock cutoffs. `--target-time` and `--max-positions` limit the total work per target. Use `--seed` to vary the order in which edits are tried.
 
 ## Puzzle targets
 
@@ -33,21 +35,15 @@ For each target, the key must be the only Gold move that forces a win within the
 
 ## Generation
 
-1. Check the starting board for the exact target length. If needed, try to establish that length by removing one piece, lowering a rank, or adding one piece.
-2. If the board has multiple keys, try adding pieces to reduce that count until exactly one key remains.
+1. On the unedited board, find the Gold moves whose shortest forced win after that move is exactly the target length. Keep one representative per resulting position. A different Gold move may win sooner. End the target if the search finds no eligible move.
+2. If the original board does not already have a unique key at the target length, try adding pieces. The resulting board must have at least one eligible move from step 1. Its key is unique when every other resulting position fails to force a win within the horizon. End the target if no eligible move can be made the unique key. Once it is unique, lock the exact step sequence that works on both boards.
 3. Hold that key fixed and try adding pieces to make ply 3 unique after every maximum-delay reply. First minimize the number of replies with multiple winning answers, then minimize the number of excess answers across those replies.
 4. With both uniqueness conditions verified, try removing pieces until a pass makes no further changes.
 5. Try merging adjacent non-rabbit ranks in the order Cat/Dog, Dog/Horse, Horse/Camel, and Camel/Elephant. Lower the higher rank for both colors whenever the edit respects piece limits and preserves the puzzle and the listed solution steps. Repeat until a pass makes no further changes.
 
-The included test position yields a three-piece `uwi2` in sparse mode. To reproduce that search, run
-
-```sh
-python generate.py test-position_abstract-play.json --target uwi2 --sparse-seeds --max-positions 375
-```
-
 During piece addition, choose from the piece types and colors with material available. The weights start uniform. Consider empty squares where the edit leaves a valid position, skipping unsupported trap placements and rabbits already on their own goal rank. Try up to three different piece-and-color choices without improvement before ending a uniqueness pass.
 
-After finding a seed, every accepted edit preserves the exact forced-win length. Once locked, the key's original square-to-square steps must remain legal and lead to the unique winning result on the edited board. Captures and piece letters are written from the edited board. Both uniqueness requirements remain in force during piece removal and rank reduction.
+Every accepted edit in the uniqueness search has the exact target win length under optimal play. Once locked, the key's original square-to-square steps must remain legal and lead to the unique winning result on the edited board. Captures and piece letters are written from the edited board. Both uniqueness requirements remain in force during piece removal and rank reduction.
 
 ### Sharp2015 and verification
 
@@ -57,8 +53,10 @@ The wrapper runs `sharp2015 analyze` with a depth in steps and a time limit. The
 
 For each verified target, the terminal lists the target, its initial position, and the key. The generator also saves two files per target in `puzzles/` by default. Use `--output-dir` to set the destination.
 
-- `uwi2.txt`, `uwi3.txt`, or `uwi4.txt` contains the initial position, an ASCII board, and the simplified solution tree. The board uses `.` for an empty square and `x` for an empty trap, with one space between files. The tree lists the key, each distinct maximum-delay Silver reply, and its unique Gold continuation. The tree ends at ply 3.
-- `uwi2.json`, `uwi3.json`, or `uwi4.json` contains a playable Abstract Play state. Paste it into the playground's game-state import field. The JSON uses free setup with setup already complete, so Gold starts with a full four-step turn.
+Files are named `yyyy-mm-dd-uwi<N>-<ply>-<gid>.<ext>`, using the local generation date, target, completed source ply, and Abstract Play game UUID.
+
+- The `.txt` file contains the initial position, an ASCII board, and the simplified solution tree. The board uses `.` for an empty square and `x` for an empty trap, with one space between files. The tree lists the key, each distinct maximum-delay Silver reply, and its unique Gold continuation. The tree ends at ply 3.
+- The `.json` file contains a playable Abstract Play state. Paste it into the playground's game-state import field. The JSON uses free setup with setup already complete, so Gold starts with a full four-step turn.
 
 ## Notation
 

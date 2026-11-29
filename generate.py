@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from dataclasses import dataclass
-from itertools import combinations
+from datetime import date
 import json
 import math
 from pathlib import Path
@@ -11,6 +11,7 @@ import random
 import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic
+from uuid import UUID
 
 
 SQUARES = tuple(f"{file}{rank}" for rank in range(8, 0, -1) for file in "abcdefgh")
@@ -45,12 +46,22 @@ def valid_board(board):
     ) for trap, adjacent in TRAP_NEIGHBOURS.items())
 
 
-def load_position(path):
+@dataclass(frozen=True)
+class SourcePosition:
+    board: str
+    version: str
+    timestamp: str
+    ply: int
+    game_id: UUID
+
+
+def load_position(path, game_id=None, source_ply=None):
     state = json.loads(path.read_text(encoding="utf-8-sig"))
     if (state["game"] != "arimaa" or state["numplayers"] != 2
             or set(state["variants"]) - {"eee", "free"}):
         raise ValueError("Expected two-player Arimaa with standard, Endless Endgame, or free setup.")
-    last = state["stack"][-1]
+    stack = state["stack"]
+    last = stack[-1]
     if state["gameover"] or any(last.get("hands") or ()) or last["currplayer"] not in (1, 2):
         raise ValueError("Expected a live position at the start of a turn, after setup.")
     encoded = last["board"]
@@ -69,7 +80,19 @@ def load_position(path):
     board = "".join(cells)
     if not valid_board(board):
         raise ValueError("Expected a legal live board with standard material limits.")
-    return board, last["_version"], last["_timestamp"]
+    if game_id is None:
+        value = state.get("gid")
+        if value is None:
+            raise ValueError("The export has no game UUID. Supply --game-id.")
+        if not isinstance(value, str):
+            raise ValueError("Expected gid to be an Abstract Play game UUID string.")
+        game_id = UUID(value)
+    if source_ply is None:
+        setup_plies = 0 if "eee" in state["variants"] else 2
+        source_ply = state.get("ply", max(0, len(stack) - 1 - setup_plies))
+        if type(source_ply) is not int or source_ply < 0:
+            raise ValueError("Expected a nonnegative source ply.")
+    return SourcePosition(board, last["_version"], last["_timestamp"], source_ply, game_id)
 
 
 def placements(board, side=None):
@@ -138,18 +161,22 @@ class Search:
         self.plies = plies
         self.moves_file = moves_file
         self.deadline = monotonic() + args.target_time
-        self.attempts = 0
+        self.positions = set()
         self.cache = {}
+        self.original = None
+        self.seeds = ()
+        self.seed_input = ""
+        self.faster_seed = False
 
     def can_continue(self):
-        return self.attempts < self.args.max_positions and monotonic() < self.deadline
+        return len(self.positions) < self.args.max_positions and monotonic() < self.deadline
 
-    def run(self, command, seconds):
+    def run(self, command, seconds, stdin=None):
         time_left = min(seconds, self.deadline - monotonic())
         if time_left <= 0:
             return None
         try:
-            return subprocess.run(command, capture_output=True, text=True,
+            return subprocess.run(command, input=stdin, capture_output=True, text=True,
                                   check=True, timeout=time_left).stdout
         except subprocess.TimeoutExpired:
             return None
@@ -175,19 +202,42 @@ class Search:
                 return int(columns[1]) == 1_000_000 - 4 * self.plies
         raise RuntimeError("Sharp's analyze command did not return a search summary.")
 
+    def find_seeds(self, board):
+        if not self.can_continue():
+            return
+        self.original = board
+        self.positions.add(board)
+        output = self.run([self.args.verifier, board, str(self.plies), "seed"],
+                          self.args.verify_time)
+        if output is None or output.strip() == "miss":
+            return
+        seeds = []
+        for line in output.splitlines():
+            if line == "fast":
+                self.faster_seed = True
+            elif line.startswith("seed\t"):
+                seeds.append(line.split("\t", 1)[1])
+            else:
+                raise RuntimeError("Invalid verifier response for the original board.")
+        self.seeds = tuple(seeds)
+        self.seed_input = "".join(f"{seed}\n" for seed in seeds)
+
     def assess(self, board, locked_key=None, *, screen=False):
         identifier = (board, locked_key)
         if identifier in self.cache:
             return self.cache[identifier]
-        if not self.can_continue():
+        if board not in self.positions and not self.can_continue():
             return None
-        self.attempts += 1
+        self.positions.add(board)
         result = None
         if not screen or self.sharp_candidate(board):
             command = [self.args.verifier, board, str(self.plies)]
-            if locked_key is not None:
-                command.append(locked_key)
-            output = self.run(command, self.args.verify_time)
+            if locked_key is None:
+                command.extend(["eligible", self.original])
+                output = self.run(command, self.args.verify_time, self.seed_input)
+            else:
+                command.extend(["locked", locked_key])
+                output = self.run(command, self.args.verify_time)
             if output is not None and output.strip() != "miss":
                 header, *branches = output.splitlines()
                 label, count, key = header.split("\t")
@@ -204,57 +254,8 @@ class Search:
         return result
 
 
-def sparse_positions(board):
-    occupied = [index for index, piece in enumerate(board) if piece != "."]
-    for size in (2, 3):
-        groups = sorted(combinations(occupied, size), key=lambda group: sum(
-            abs(a // 8 - b // 8) + abs(a % 8 - b % 8) for a, b in combinations(group, 2)
-        ))
-        for group in groups:
-            candidate = "".join(piece if index in group else "." for index, piece in enumerate(board))
-            if valid_board(candidate):
-                yield candidate
-
-
-def seed_position(board, search, rng):
-    result = search.assess(board)
-    if result is not None:
-        return board, result
-
-    if search.args.sparse_seeds:
-        for candidate in sparse_positions(board):
-            if not search.can_continue():
-                return None
-            result = search.assess(candidate)
-            if result is not None and result.verified:
-                return candidate, result
-        return None
-
-    simpler = list(removals(board)) + list(rank_merges(board))
-    rng.shuffle(simpler)
-    for candidate in simpler:
-        if not search.can_continue():
-            return None
-        result = search.assess(candidate, screen=True)
-        if result is not None:
-            return candidate, result
-
-    pieces = available(board)
-    rng.shuffle(pieces)
-    for piece in pieces:
-        candidates = list(additions(board, piece))
-        rng.shuffle(candidates)
-        for candidate in candidates:
-            if not search.can_continue():
-                return None
-            result = search.assess(candidate, screen=True)
-            if result is not None:
-                return candidate, result
-    return None
-
-
 def make_unique(board, result, search, rng, measure, locked_key=None):
-    while measure(result) != (0, 0) and search.can_continue():
+    while (result is None or measure(result) != (0, 0)) and search.can_continue():
         pieces = available(board)
         best = None
         for _ in range(min(3, len(pieces))):
@@ -271,7 +272,8 @@ def make_unique(board, result, search, rng, measure, locked_key=None):
                 score = measure(tested)
                 if score == (0, 0):
                     return candidate, tested
-                if score < measure(result) and (best is None or score < measure(best[1])):
+                if ((result is None or score < measure(result))
+                        and (best is None or score < measure(best[1]))):
                     best = (candidate, tested)
             if best is not None:
                 break
@@ -308,19 +310,25 @@ def simplify(board, result, search):
 
 
 def generate(board, search, rng):
-    seed = seed_position(board, search, rng)
-    if seed is None:
+    search.find_seeds(board)
+    if not search.seeds:
         return None
-    board, result = make_unique(*seed, search, rng, lambda item: (item.keys - 1, 0))
-    if result.keys > 1:
+
+    if len(search.seeds) == 1 and not search.faster_seed:
+        result = search.assess(board, search.seeds[0])
+    else:
+        result = None if search.faster_seed else Assessment(len(search.seeds), search.seeds[0], ())
+        board, result = make_unique(board, result, search, rng, lambda item: (item.keys - 1, 0))
+    if result is None or result.keys != 1:
         return None
+
     board, result = make_unique(board, result, search, rng, lambda item: item.score, result.key)
     if not result.verified:
         return None
     return simplify(board, result, search)
 
 
-def write_puzzle(directory, target, board, result, version, timestamp):
+def write_puzzle(directory, target, board, result, source, run_date):
     position = placements(board)
     diagram = [
         " ".join(piece if piece != "." or square not in TRAPS else "x"
@@ -337,9 +345,9 @@ def write_puzzle(directory, target, board, result, version, timestamp):
         "gameover": False,
         "winner": [],
         "stack": [{
-            "_version": version,
+            "_version": source.version,
             "_results": [],
-            "_timestamp": timestamp,
+            "_timestamp": source.timestamp,
             "currplayer": 1,
             "board": {
                 "dataType": "Map",
@@ -349,8 +357,9 @@ def write_puzzle(directory, target, board, result, version, timestamp):
         }],
     }
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{target}.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
-    (directory / f"{target}.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    stem = f"{run_date}-{target}-{source.ply}-{source.game_id}"
+    (directory / f"{stem}.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
+    (directory / f"{stem}.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     print(f"{target}\n{position}\n1g {result.key}", flush=True)
 
 
@@ -368,9 +377,18 @@ def positive_count(text):
     return value
 
 
+def nonnegative_ply(text):
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative ply")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("position", type=Path, help="Abstract Play state JSON")
+    parser.add_argument("--game-id", type=UUID, help="source Abstract Play game UUID")
+    parser.add_argument("--source-ply", type=nonnegative_ply, help="source ply for a trimmed export")
     parser.add_argument("--sharp", default="sharp2015", help="path to the Sharp2015 executable")
     parser.add_argument("--verifier", default=str(Path(__file__).with_name("arimaa-verify").resolve()))
     parser.add_argument("--output-dir", type=Path, default=Path("puzzles"))
@@ -385,20 +403,22 @@ def main():
     parser.add_argument("--max-positions", type=positive_count, default=80,
                         help="maximum positions examined per target")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--sparse-seeds", action="store_true",
-                        help="try retaining just two or three original pieces if the input has no seed")
     args = parser.parse_args()
 
     try:
-        board, version, timestamp = load_position(args.position)
+        source = load_position(args.position, args.game_id, args.source_ply)
+        run_date = date.today().isoformat()
         with TemporaryDirectory() as temp:
             for target in dict.fromkeys(args.target or TARGETS):
                 search = Search(args, TARGETS[target], Path(temp) / "position.moves")
-                result = generate(board, search, random.Random(args.seed))
+                result = generate(source.board, search, random.Random(args.seed))
                 if result is None:
-                    print(f"{target}: no puzzle verified ({search.attempts} positions tried)", flush=True)
+                    detail = "no original move verified at the target length" if not search.seeds else (
+                        f"{len(search.positions)} positions tried"
+                    )
+                    print(f"{target}: no puzzle verified ({detail})", flush=True)
                 else:
-                    write_puzzle(args.output_dir, target, *result, version, timestamp)
+                    write_puzzle(args.output_dir, target, *result, source, run_date)
     except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as error:
         parser.exit(1, f"Error: {error}\n")
 

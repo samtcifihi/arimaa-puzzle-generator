@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -43,11 +44,11 @@ using History = std::vector<Position>;
 // no pending action, so the same intermediate board and step can be merged.
 template<class Visit>
 bool visit_steps(Board& board, const Position& start, const History& history,
-                 Seen& seen, move_t prefix, Visit& visit, bool& any) {
+                 Seen& seen, move_t prefix, Visit& visit, bool& any, bool merge) {
     Position position(board);
     if (board.player != start.player && position.pieces == start.pieces)
         return false;
-    if (!seen.insert(position).second)
+    if (merge && !seen.insert(position).second)
         return false;
 
     if (board.player != start.player) {
@@ -70,7 +71,7 @@ bool visit_steps(Board& board, const Position& start, const History& history,
         UndoMoveData undo;
         board.makeMove(moves[i], undo);
         bool stop = visit_steps(board, start, history, seen,
-                                concatMoves(prefix, moves[i], step), visit, any);
+                                concatMoves(prefix, moves[i], step), visit, any, merge);
         board.undoMove(undo);
         if (stop)
             return true;
@@ -79,9 +80,9 @@ bool visit_steps(Board& board, const Position& start, const History& history,
 }
 
 template<class Visit>
-bool visit_turns(Board& board, const History& history, Visit visit, bool& any) {
+bool visit_turns(Board& board, const History& history, Visit visit, bool& any, bool merge = true) {
     Seen seen;
-    return visit_steps(board, Position(board), history, seen, ERRMOVE, visit, any);
+    return visit_steps(board, Position(board), history, seen, ERRMOVE, visit, any, merge);
 }
 
 // A fast positive test only. Validate the proposed steps and terminal board
@@ -144,16 +145,19 @@ struct Moves {
     move_t first = ERRMOVE;
 };
 
-Moves winning_moves(Board& board, History& history, int plies, bool* too_fast = nullptr) {
+Moves winning_moves(Board& board, History& history, int plies,
+                    Seen* positions = nullptr, bool* too_fast = nullptr) {
     Moves wins;
     bool any = false;
     visit_turns(board, history, [&](Board& next, move_t move, const Position& pos) {
         history.push_back(pos);
         if (gold_wins(next, history, plies - 1)) {
-            if (wins.count++ == 0)
-                wins.first = move;
             if (too_fast != nullptr)
                 *too_fast = gold_wins(next, history, plies - 2);
+            if (wins.count++ == 0)
+                wins.first = move;
+            if (positions != nullptr)
+                positions->insert(pos);
         }
         history.pop_back();
         return too_fast != nullptr && *too_fast;
@@ -168,18 +172,72 @@ std::string notation(const Board& board, move_t move) {
     return result;
 }
 
-move_t matching_key(const Board& board, move_t key, const std::string& lock) {
+bool play_turn(Board& board, move_t move) {
+    const Position start(board);
+    if (move == ERRMOVE || move == PASSMOVE || move == QPASSMOVE ||
+        !board.makeMoveLegalNoUndo(move))
+        return false;
+    if (board.step != 0)
+        board.makeMove(PASSMOVE);
+    return board.player != start.player && Position(board).pieces != start.pieces;
+}
+
+move_t matching_key(const Board& board, const Seen& wins, const std::string& lock) {
     move_t requested;
-    if (!Board::tryReadMove(lock, requested) || requested == ERRMOVE)
-        return ERRMOVE;
-    Board requested_board = board;
-    if (!requested_board.makeMoveLegalNoUndo(requested))
-        return ERRMOVE;
-    if (requested_board.step != 0)
-        requested_board.makeMove(PASSMOVE);
-    Board key_board = board;
-    key_board.makeMove(key);
-    return Position(requested_board) == Position(key_board) ? requested : ERRMOVE;
+    Board next = board;
+    if (Board::tryReadMove(lock, requested) && play_turn(next, requested) &&
+        wins.count(Position(next)) != 0)
+        return requested;
+    return ERRMOVE;
+}
+
+void find_seeds(Board& board, History& history, int plies) {
+    const Board root = board;
+    bool any = false;
+    bool faster = false;
+    visit_turns(board, history, [&](Board& next, move_t move, const Position& pos) {
+        history.push_back(pos);
+        if (gold_wins(next, history, plies - 1)) {
+            if (gold_wins(next, history, plies - 2))
+                faster = true;
+            else
+                std::cout << "seed\t" << notation(root, move) << '\n';
+        }
+        history.pop_back();
+        return false;
+    }, any);
+    if (faster)
+        std::cout << "fast\n";
+}
+
+move_t shared_key(Board& board, History& history, const Seen& wins, const Board& original) {
+    Seen original_wins;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        move_t move;
+        Board next = original;
+        if (!Board::tryReadMove(line, move) || !play_turn(next, move))
+            throw std::runtime_error("Invalid original winning move");
+        original_wins.emplace(next);
+        next = board;
+        if (play_turn(next, move) && wins.count(Position(next)) != 0)
+            return move;
+    }
+
+    // An original representative can become illegal after an edit. Examine
+    // alternate step orders that reach the same winning position on both boards.
+    move_t shared = ERRMOVE;
+    bool any = false;
+    visit_turns(board, history, [&](Board&, move_t move, const Position& pos) {
+        if (wins.count(pos) == 0)
+            return false;
+        Board next = original;
+        if (!play_turn(next, move) || original_wins.count(Position(next)) == 0)
+            return false;
+        shared = move;
+        return true;
+    }, any, false);
+    return shared;
 }
 
 bool read_board(const std::string& cells, Board& board) {
@@ -204,8 +262,10 @@ bool read_board(const std::string& cells, Board& board) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3 || argc > 4) {
-        std::cerr << "Usage: verify POSITION 3|5|7 [LOCKED_KEY]\n";
+    const std::string mode = argc >= 4 ? argv[3] : "";
+    if (!((argc == 4 && mode == "seed") ||
+          (argc == 5 && (mode == "eligible" || mode == "locked")))) {
+        std::cerr << "Usage: verify POSITION 3|5|7 seed|eligible ORIGINAL_POSITION|locked KEY\n";
         return EXIT_FAILURE;
     }
     const std::string depth = argv[2];
@@ -223,12 +283,26 @@ int main(int argc, char** argv) {
 
     const int plies = depth.front() - '0';
     History history{Position(board)};
+    if (mode == "seed") {
+        find_seeds(board, history, plies);
+        return EXIT_SUCCESS;
+    }
+
+    Seen positions;
     bool too_fast = false;
-    const Moves keys = winning_moves(board, history, plies, &too_fast);
-    move_t key = keys.first;
-    if (argc == 4 && keys.count == 1)
-        key = matching_key(board, key, argv[3]);
-    if (too_fast || key == ERRMOVE || (argc == 4 && keys.count != 1)) {
+    const Moves keys = winning_moves(board, history, plies, &positions, &too_fast);
+    move_t key = ERRMOVE;
+    if (!too_fast && keys.count != 0) {
+        if (mode == "eligible") {
+            Board original;
+            if (!read_board(argv[4], original))
+                return EXIT_FAILURE;
+            key = shared_key(board, history, positions, original);
+        } else if (keys.count == 1) {
+            key = matching_key(board, positions, argv[4]);
+        }
+    }
+    if (key == ERRMOVE) {
         std::cout << "miss\n";
         return EXIT_SUCCESS;
     }
