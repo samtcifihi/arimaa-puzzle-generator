@@ -141,7 +141,7 @@ def replay_record_turn(cells, results, player, setup):
         raise ValueError("Missing recorded placements or movement steps.")
 
 
-def load_record_positions(record, game_id=None):
+def load_record_positions(record, game_id=None, source_ply=None):
     header = record["header"]
     game = header["game"]
     if (game["name"].casefold() != "arimaa"
@@ -161,12 +161,20 @@ def load_record_positions(record, game_id=None):
     cells = record_starting_board(starting_position)
     setup_turns = 0 if starting_position else 2
     timestamp = header.get("date-start") or datetime.now().astimezone().isoformat()
-    turns = [slot for round_moves in record["moves"] for slot in round_moves if slot is not None]
-    positions = []
-    player = 1
     # A completed record's final entry either reaches a terminal board or is
     # an off-board action. In the latter case the last played board is retained.
-    for index, turn in enumerate(turns[:-1]):
+    turns = [slot for round_moves in record["moves"] for slot in round_moves if slot is not None][:-1]
+    if source_ply is not None:
+        last_ply = len(turns) - setup_turns
+        if last_ply < 1:
+            raise ValueError("The game record has no playable source plies.")
+        if not 1 <= source_ply <= last_ply:
+            raise ValueError(f"Source ply {source_ply} is unavailable. Choose a ply from 1 to {last_ply}.")
+        turns = turns[:setup_turns + source_ply]
+
+    positions = []
+    player = 1
+    for index, turn in enumerate(turns):
         move, results = (turn, []) if isinstance(turn, str) else (turn["move"], turn.get("result", []))
         if move in OFF_BOARD_MOVES or any(effect["type"] in OFF_BOARD_RESULTS for effect in results):
             raise ValueError("An off-board ending must be the final entry in the record.")
@@ -175,8 +183,9 @@ def load_record_positions(record, game_id=None):
             player = 3 - player
             if index >= setup_turns:
                 ply = index + 1 - setup_turns
-                positions.append(source_position(cells, player, AP_ARIMAA_VERSION,
-                                                 timestamp, ply, game_id))
+                position = source_position(cells, player, AP_ARIMAA_VERSION, timestamp, ply, game_id)
+                if source_ply is None or ply == source_ply:
+                    positions.append(position)
         except (KeyError, ValueError) as error:
             raise ValueError(f"Could not replay record turn {index + 1}: {error}") from error
     return positions
@@ -247,46 +256,72 @@ class Search:
         self.args = args
         self.plies = plies
         self.moves_file = moves_file
-        self.deadline = monotonic() + args.target_time
+        self.deadline = monotonic() + args.target_time if args.target_time else math.inf
         self.positions = set()
         self.cache = {}
         self.original = None
         self.seeds = ()
         self.seed_input = ""
         self.faster_seed = False
+        self.failure_reason = ""
+        self.timeouts = set()
+        self.sharp_search_time_reached = False
+        self.position_limit_reached = False
 
     def can_continue(self):
-        return len(self.positions) < self.args.max_positions and monotonic() < self.deadline
+        if monotonic() >= self.deadline:
+            self.timeouts.add("target_time")
+            return False
+        if len(self.positions) >= self.args.max_positions:
+            self.position_limit_reached = True
+            return False
+        return True
 
-    def run(self, command, seconds, stdin=None):
-        time_left = min(seconds, self.deadline - monotonic())
-        if time_left <= 0:
+    def run(self, command, time_option, stdin=None):
+        process_time = getattr(self.args, time_option) or math.inf
+        target_time = self.deadline - monotonic()
+        if target_time <= 0:
+            self.timeouts.add("target_time")
             return None
+        time_left = min(process_time, target_time)
+        timeout = None if math.isinf(time_left) else time_left
         try:
             return subprocess.run(command, input=stdin, capture_output=True, text=True,
-                                  check=True, timeout=time_left).stdout
+                                  check=True, timeout=timeout).stdout
         except subprocess.TimeoutExpired:
+            self.timeouts.add("target_time" if target_time <= process_time else time_option)
             return None
         except subprocess.CalledProcessError as error:
             detail = error.stderr.strip() or error.stdout.strip()
             raise RuntimeError(f"{command[0]} exited with {error.returncode}: {detail}") from error
 
     def sharp_candidate(self, board):
+        depth_limit = 4 * self.plies
         self.moves_file.write_text(
             f"1g {placements(board, True)}\n1s {placements(board, False)}\n2g\n",
             encoding="ascii",
         )
-        output = self.run([
+        command = [
             self.args.sharp, "analyze", str(self.moves_file),
-            "-d", str(4 * self.plies), "-t", str(self.args.search_time),
+            "-d", str(depth_limit),
             "-safeprune", "-hashmem", "32M",
-        ], self.args.engine_timeout)
+        ]
+        if self.args.search_time:
+            command.extend(["-t", str(self.args.search_time)])
+        output = self.run(command, "engine_timeout")
         if output is None:
             return False
         for line in output.splitlines():
             columns = line.split("\t", 6)
             if len(columns) == 7 and columns[1].lstrip("-").isdigit():
-                return int(columns[1]) == 1_000_000 - 4 * self.plies
+                score = int(columns[1])
+                if score == 1_000_000 - depth_limit:
+                    return True
+                # Sharp reports depth and elapsed search time, but no stop reason.
+                if (self.args.search_time and abs(score) < 990_000
+                        and float(columns[0]) < depth_limit and float(columns[5]) >= self.args.search_time):
+                    self.sharp_search_time_reached = True
+                return False
         raise RuntimeError("Sharp's analyze command did not return a search summary.")
 
     def find_seeds(self, board):
@@ -294,8 +329,7 @@ class Search:
             return
         self.original = board
         self.positions.add(board)
-        output = self.run([self.args.verifier, board, str(self.plies), "seed"],
-                          self.args.verify_time)
+        output = self.run([self.args.verifier, board, str(self.plies), "seed"], "verify_time")
         if output is None or output.strip() == "miss":
             return
         seeds = []
@@ -321,10 +355,10 @@ class Search:
             command = [self.args.verifier, board, str(self.plies)]
             if locked_key is None:
                 command.extend(["eligible", self.original])
-                output = self.run(command, self.args.verify_time, self.seed_input)
+                output = self.run(command, "verify_time", self.seed_input)
             else:
                 command.extend(["locked", locked_key])
-                output = self.run(command, self.args.verify_time)
+                output = self.run(command, "verify_time")
             if output is not None and output.strip() != "miss":
                 header, *branches = output.splitlines()
                 label, count, key = header.split("\t")
@@ -339,6 +373,21 @@ class Search:
                 result = Assessment(int(count), key, tuple(replies))
         self.cache[identifier] = result
         return result
+
+    def failure_details(self):
+        count = len(self.positions)
+        details = [self.failure_reason, f"{count} position{'s' if count != 1 else ''} tried"]
+        if self.position_limit_reached:
+            details.append("reached --max-positions")
+        if "target_time" in self.timeouts:
+            details.append("reached the --target-time deadline")
+        process_timeouts = self.timeouts - {"target_time"}
+        if process_timeouts:
+            flags = ", ".join("--" + name.replace("_", "-") for name in sorted(process_timeouts))
+            details.append(f"calls timed out at {flags}")
+        if self.sharp_search_time_reached:
+            details.append("Sharp2015 may have reached --search-time")
+        return ", ".join(details)
 
 
 def make_unique(board, result, search, rng, measure, locked_key=None):
@@ -399,6 +448,8 @@ def simplify(board, result, search):
 def generate(board, search, rng):
     search.find_seeds(board)
     if not search.seeds:
+        search.failure_reason = ("original-position check did not finish" if search.timeouts else
+                                 f"no original opening move forces a win in exactly {search.plies} plies")
         return None
 
     if len(search.seeds) == 1 and not search.faster_seed:
@@ -407,10 +458,12 @@ def generate(board, search, rng):
         result = None if search.faster_seed else Assessment(len(search.seeds), search.seeds[0], ())
         board, result = make_unique(board, result, search, rng, lambda item: (item.keys - 1, 0))
     if result is None or result.keys != 1:
+        search.failure_reason = "could not verify a unique opening move"
         return None
 
     board, result = make_unique(board, result, search, rng, lambda item: item.score, result.key)
     if not result.verified:
+        search.failure_reason = "could not verify a unique Gold continuation for each maximum-delay Silver reply"
         return None
     return simplify(board, result, search)
 
@@ -450,10 +503,10 @@ def write_puzzle(directory, target, board, result, source, run_date):
     print(f"{target}\n{position}\n1g {result.key}", flush=True)
 
 
-def positive_time(text):
+def nonnegative_time(text):
     value = float(text)
-    if not math.isfinite(value) or value <= 0:
-        raise argparse.ArgumentTypeError("expected a positive finite duration")
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative finite duration")
     return value
 
 
@@ -475,18 +528,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("position", type=Path, help="Abstract Play state or game record JSON")
     parser.add_argument("--game-id", type=UUID, help="source Abstract Play game UUID")
-    parser.add_argument("--source-ply", type=nonnegative_ply, help="source ply for a trimmed export")
+    parser.add_argument("--source-ply", type=nonnegative_ply,
+                        help="analyze only this completed ply of a game record, or label a position export")
     parser.add_argument("--sharp", default="sharp2015", help="path to the Sharp2015 executable")
     parser.add_argument("--verifier", default=str(Path(__file__).with_name("arimaa-verify").resolve()))
     parser.add_argument("--output-dir", type=Path, default=Path("puzzles"))
     parser.add_argument("--target", choices=TARGETS, action="append", help="repeat to select targets")
-    parser.add_argument("--search-time", type=positive_time, default=1.0, help="Sharp search seconds")
-    parser.add_argument("--engine-timeout", type=positive_time, default=2.0,
-                        help="Sharp process wall-clock seconds")
-    parser.add_argument("--verify-time", type=positive_time, default=3.0,
-                        help="verifier process wall-clock seconds")
-    parser.add_argument("--target-time", type=positive_time, default=30.0,
-                        help="total wall-clock seconds per target")
+    parser.add_argument("--search-time", type=nonnegative_time, default=1.0,
+                        help="Sharp search seconds (0 uses Sharp's built-in ceiling)")
+    parser.add_argument("--engine-timeout", type=nonnegative_time, default=2.0,
+                        help="Sharp process wall-clock seconds (0 disables this limit)")
+    parser.add_argument("--verify-time", type=nonnegative_time, default=3.0,
+                        help="verifier process wall-clock seconds (0 disables this limit)")
+    parser.add_argument("--target-time", type=nonnegative_time, default=30.0,
+                        help="total wall-clock seconds per target (0 disables this limit)")
     parser.add_argument("--max-positions", type=positive_count, default=80,
                         help="maximum positions examined per target")
     parser.add_argument("--seed", type=int, default=0)
@@ -497,9 +552,7 @@ def main():
         document = json.loads(args.position.read_text(encoding="utf-8-sig"))
         game_record = "header" in document and "moves" in document
         if game_record:
-            if args.source_ply is not None:
-                raise ValueError("--source-ply applies to a single position export.")
-            sources = load_record_positions(document, args.game_id)
+            sources = load_record_positions(document, args.game_id, args.source_ply)
             if not sources:
                 print("No playable positions after a ply in this record.", flush=True)
         else:
@@ -515,10 +568,7 @@ def main():
                     search = Search(args, TARGETS[target], moves_file)
                     result = generate(source.board, search, random.Random(args.seed))
                     if result is None:
-                        detail = "no original move verified at the target length" if not search.seeds else (
-                            f"{len(search.positions)} positions tried"
-                        )
-                        print(f"{target}: no puzzle verified ({detail})", flush=True)
+                        print(f"{target}: no puzzle verified ({search.failure_details()})", flush=True)
                     else:
                         write_puzzle(args.output_dir, target, *result, source, run_date)
     except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as error:
