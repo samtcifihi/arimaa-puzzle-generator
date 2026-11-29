@@ -1,113 +1,67 @@
 # Arimaa Puzzle Generator
 
-A wrapper using [sharp2015](https://github.com/lightvector/arimaasharp) to generate puzzles.
+A Python wrapper that uses [Sharp2015](https://github.com/lightvector/arimaasharp) to search for Arimaa puzzles and a bounded solver to verify them.
 
-## Puzzle Targets
+## Run the generator
 
-- `unique`: A move is considered `unique` if it results in the same final position as other qualifying moves. Ie, moves which result in the same position are treated as equivalent.
-- When ply `n` is required to be `unique`, for all ply leading up to ply `n` such that both sides are maximizing their objective, there is a single unique solution to ply `n`.
-- The `key` is ply 1.
+Use Python 3.9 or later and a Sharp2015 executable that supports `analyze`. Build the companion verifier from a checkout of the Sharp source. The build script uses GCC and a GNU-compatible linker. It can run on Linux or under WSL.
 
-### Gold to Win
-
-Gold always plays first.
-
-- `uwi2` (aka `3-te`)
-  - ply 1 (the key) must be unique. Ie, all other moves must either lose or take longer than 3 ply to win.
-  - Ply 3 must be unique. Ie, for all ply 2 moves which maximize delay against the key, the ply 3 solution which wins immediately must be unique.
-- `uwi3` (aka `5-te`)
-  - ply 1 (the key) must be unique. Ie, all other moves must either lose or take longer than 5 ply to win.
-  - Ply 3 must be unique. Ie, for all ply 2 moves which maximize delay against the key, the ply 3 solution which wins on ply 5 must be unique.
-- `uwi4` (aka `7-te`)
-  - ply 1 (the key) must be unique. Ie, all other moves must either lose or take longer than 7 ply to win.
-  - Ply 3 must be unique. Ie, for all ply 2 moves which maximize delay against the key, the ply 3 solution which wins on ply 7 must be unique.
-
-#### Gold to Win Algorithm (Position -> Puzzle)
-
-Throughout the algorithm, keep the solution (with gold trying to minimize ply to win and silver trying to maximize ply to loss) at the specified level.
-
-1. Flip the sides if it's Silver to play, to normalize on Gold to play.
-2. Make ply 1 unique (if it isn't already).
-3. Make ply 3 unique while holding the key constant and keeping ply 1 unique.
-4. Iteratively remove pieces, keeping the key constant, and plies 1 and 3 unique.
-5. Reduce Piece Ranks.
-
-##### 2,3: Making a Ply Unique
-
-```pseudocode
-// In EMHDCRemhdcr order, weights which will bias which pieces the algorithm randomly picks to try to gain uniqueness.
-// It's a constant currently set to unbiased weights, but once we have a collection of generated puzzles, it will be changed to reflect the actual piece distribution of puzzles.
-PIECE_BIAS[int] = [
-    1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1
-]
-
-choose a piece p at random, biased according to PIECE_BIAS, only across pieces which are available
-for each empty square (excluding the respective goal ranks for rabbits, as well as trap squares on which they would be immediately captured), check if adding p there reduces the ratio (solutions / queries) where solutions is the total number of answers which minimize length in response to the opponent maximizing length and so on, and queries is the total number of previous ply moves it needs to answer (min 1, in the case of ply 1). For a unique solution, (solutions / queries == 1.0) because (solutions == queries).
-    if adding p there resulted in all unique solutions on that ply (ie, solutions == queries),
-        add p there and terminate the algorithm
-    else if adding p there resulted in (solutions / queries) getting strictly lower than it has so far in the algorithm,
-        note that best so far and continue the for loop
-
-if the for loop concludes without finding a way to add p which results in a unique solution (ie, solutions == queries),
-    if the lowest (solutions / queries) value it found was lower than the value before adding p,
-        add p in the place it found the lowest value for (solutions / queries)
-        go back to the "choose a piece p at random..." step
-    else if the algorithm has now tried 3 times in a row to find a piece p and add it somewhere and none of them improved (solutions / queries),
-        terminate the algorithm and report it can't find a unique solution
-    else,
-        go back to the "choose a piece p at random..." step, but don't let it pick the same p as it's already tried since the last time a p was successfully added
+```sh
+git clone https://github.com/lightvector/arimaasharp.git
+git -C arimaasharp checkout 5f336a7d5e1e9ed289d73e06d514aaea31ebdb07
+bash build-verifier.sh arimaasharp
+python generate.py test-position_abstract-play.json --sharp ./sharp2015
 ```
 
-##### 4: Iteratively Removing Pieces
+The input is a two-player Arimaa game-state export from the Abstract Play playground. The generator reads the last position in `stack`. It accepts live positions after setup, with standard, Endless Endgame, or free setup and standard material limits. Silver-to-move positions are reflected across the horizontal midline and have their colors swapped. Every puzzle starts with Gold to play and fresh repetition history. The included test file contains the final exported snapshot from Abstract Play game `3f0b3534-292e-45f9-a861-a28646e0603e`.
 
-```pseudocode
-let pieces[] be an array where each element specifies a color, piece type, and board square
+The generator tries all three targets by default. Use `--target uwi2` to focus on one and repeat the flag to select several. `--search-time` limits each Sharp search. `--engine-timeout` and `--verify-time` are the per-process wall-clock cutoffs. `--target-time` and `--max-positions` limit the total work per target. Use `--seed` to vary the order in which edits are tried. For a sparse search, use `--sparse-seeds`. If the original position has no verified seed within budget, this mode tests boards retaining two or three original pieces in their original squares. It tries nearby groups first and looks for a board that already satisfies both uniqueness conditions.
 
-for p in pieces {
-    if ((removing p) would (keep the solution taking the correct number of moves, the key the same, and plies 1 and 3 unique)) {
-        remove p
-    }
-}
+## Puzzle targets
 
-repeat for loop until a pass through it does not result in any pieces being removed
+A ply is one complete turn of up to four steps. Gold minimizes the number of plies until a Gold win, and Silver maximizes it. A line where Gold cannot force a win counts as longer than any forced win. Goal, rabbit elimination, and immobilization all qualify as wins.
+
+Two moves from the same position are equivalent if they reach the same end-of-turn board. A reply is unique if exactly one resulting position meets the win-length requirement. The key is Gold's move on ply 1.
+
+| Target | Exact forced win | Sharp root depth cap |
+| --- | --- | --- |
+| `uwi2` (`3-te`) | Ply 3 | 12 steps |
+| `uwi3` (`5-te`) | Ply 5 | 20 steps |
+| `uwi4` (`7-te`) | Ply 7 | 28 steps |
+
+For each target, the key must be the only Gold move that forces a win within the target horizon. For **each** Silver reply to the key that delays the win to the target ply, exactly one Gold move on ply 3 must still force that win. Different Silver replies can have different unique continuations. Gold may have multiple winning continuations on later plies, or after a Silver reply that loses faster.
+
+## Generation
+
+1. Check the starting board for the exact target length. If needed, try to establish that length by removing one piece, lowering a rank, or adding one piece.
+2. If the board has multiple keys, try adding pieces to reduce that count until exactly one key remains.
+3. Hold that key fixed and try adding pieces to make ply 3 unique after every maximum-delay reply. First minimize the number of replies with multiple winning answers, then minimize the number of excess answers across those replies.
+4. With both uniqueness conditions verified, try removing pieces until a pass makes no further changes.
+5. Try merging adjacent non-rabbit ranks in the order Cat/Dog, Dog/Horse, Horse/Camel, and Camel/Elephant. Lower the higher rank for both colors whenever the edit respects piece limits and preserves the puzzle and the listed solution steps. Repeat until a pass makes no further changes.
+
+The included test position yields a three-piece `uwi2` in sparse mode. To reproduce that search, run
+
+```sh
+python generate.py test-position_abstract-play.json --target uwi2 --sparse-seeds --max-positions 375
 ```
 
-##### 5: Reducing Piece Ranks
+During piece addition, choose from the piece types and colors with material available. The weights start uniform. Consider empty squares where the edit leaves a valid position, skipping unsupported trap placements and rabbits already on their own goal rank. Try up to three different piece-and-color choices without improvement before ending a uniqueness pass.
 
-```pseudocode
-for piece-pair p in [[Cat, Dog], [Dog, Horse], [Horse, Camel], [Camel, Elephant]] {
-    if ((there are no p[0] for either player) || (there are no p[1] for either player)) {
-        convert all p[0] and p[1] on both sides to p[0]
-        continue for loop
-    }
-    if (the total number of p[0] + p[1] is <= the available number of p[0] for each color) {
-        if ((converting all p[0] and p[1] on both sides to p[0]) would (leave the solution-set of moves held to be unique unchanged)) {
-            convert all p[0] and p[1] on both sides to p[0]
-            continue for loop
-        }
-    }
-}
+After finding a seed, every accepted edit preserves the exact forced-win length. Once locked, the key's original square-to-square steps must remain legal and lead to the unique winning result on the edited board. Captures and piece letters are written from the edited board. Both uniqueness requirements remain in force during piece removal and rank reduction.
 
-repeat for loop until running through it does not result in changing any pieces
-```
+### Sharp2015 and verification
+
+The wrapper runs `sharp2015 analyze` with a depth in steps and a time limit. The command can also exclude moves by resulting position via `-exclude`, which is useful for investigating alternative keys. A Sharp search returns a candidate evaluation and line. The companion verifier enumerates legal end-of-turn positions and checks bounded optimal play across all relevant replies. It uses Sharp's board and move-generation code. Only fully verified results are exported. A cutoff may leave a target unresolved even when a puzzle exists.
+
+## Output
+
+For each verified target, the terminal lists the target, its initial position, and the key. The generator also saves two files per target in `puzzles/` by default. Use `--output-dir` to set the destination.
+
+- `uwi2.txt`, `uwi3.txt`, or `uwi4.txt` contains the initial position, an ASCII board, and the simplified solution tree. The board uses `.` for an empty square and `x` for an empty trap, with one space between files. The tree lists the key, each distinct maximum-delay Silver reply, and its unique Gold continuation. The tree ends at ply 3.
+- `uwi2.json`, `uwi3.json`, or `uwi4.json` contains a playable Abstract Play state. Paste it into the playground's game-state import field. The JSON uses free setup with setup already complete, so Gold starts with a full four-step turn.
 
 ## Notation
 
-Internally, use the Arimaa Gameroom Notation and/or more abstract representation in stuff like arrays, types, and objects, as makes sense in the context
+The initial puzzle position is a space-separated list of `<piece><square>` tokens. `EMHDCR` are Gold's elephant, camel, horse, dog, cat, and rabbit. Lowercase denotes Silver. Algebraic coordinates are from Gold's perspective.
 
-`EMHDCR` are the six piece types (Elephant, Camel, Horse, Dog, Cat, Rabbit, respectively), with uppercase letters indicating gold and lowercase letters indicating silver.
-
-Moves are of the form `<turn>( <step>)+`
-    where `<turn>` is of the form `(ceil(ply * 0.5))<g|s>`
-    where `<step>` is of the form `<piece-type><square-coordinate><n|s|e|w|x>`
-    where `<g|s>` is according to whether it's gold to play (odd plies) or silver to play (even plies)
-    where `piece-type` is from `EMHDCRemhdcr`
-    where `<square-coordinates>` is the algebraic chess coordinate (from gold's perspective, as in chess) the piece starts the step at
-    where `<n|s|e|w|x>` is the direction the piece takes one step towards (`n` is towards the 8th rank, `s` is towards the 1st rank, `e` is towards the h-file, `w` is towards the a-file), or the fact that they're captured in the trap they're currently on (`x`) (listed after the step which causes it)
-
-The initial puzzle position is a space-separated list of the form `<piece-type><square-coordinate>`.
-
-## Using Sharp2015
-
-It can use the [Arimaa Engine Interface protocol](https://arimaa.janzert.com/aei/aei-protocol.html), started by running `sharp2015.exe aei`, but it sounds like `sharp2015.exe analyze` may be a better fit for this project.
+Solution moves use puzzle-relative turn numbers. The key is `1g`, the reply is `1s`, and the next Gold turn is `2g`. A step is `<piece><square><direction>`. Directions are `n` toward rank 8, `s` toward rank 1, `e` toward file h, and `w` toward file a. A capture is listed as `<piece><trap>x` after the step that caused it.
