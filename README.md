@@ -1,6 +1,6 @@
 # Arimaa Puzzle Generator
 
-A wrapper using sharp2015.exe to generating puzzles.
+A wrapper using [sharp2015](https://github.com/lightvector/arimaasharp) to generate puzzles.
 
 ## Puzzle Targets
 
