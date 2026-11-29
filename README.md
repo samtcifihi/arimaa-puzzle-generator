@@ -11,13 +11,17 @@ git clone https://github.com/lightvector/arimaasharp.git
 git -C arimaasharp checkout 5f336a7d5e1e9ed289d73e06d514aaea31ebdb07
 bash build-verifier.sh arimaasharp
 python generate.py test-position_abstract-play.json --sharp ./sharp2015
+python generate.py test-game_abstract-play.json --sharp ./sharp2015
 ```
 
-The input is a two-player Arimaa game-state export from the Abstract Play playground. The generator reads the last position in `stack`. It accepts live positions after setup, with standard, Endless Endgame, or free setup and standard material limits. Silver-to-move positions are reflected across the horizontal midline and have their colors swapped. Every puzzle starts with Gold to play and fresh repetition history.
+The generator accepts two Abstract Play JSON formats.
 
-Pass `--game-id UUID` when the export omits the game UUID, or add a top-level `gid` field to the JSON. The source ply is the number of playing turns completed before the selected board, starting at zero for the board after setup. The two placement turns in standard and free setup do not count. For a trimmed export, supply `--source-ply N` or a top-level `ply` field. The included fixture records ply 12 of Abstract Play game `3f0b3534-292e-45f9-a861-a28646e0603e`.
+- A **playground state export** containing `stack` analyzes the last snapshot. Pass `--game-id UUID` when the export omits the game UUID, or add a top-level `gid` field. For a trimmed export, supply `--source-ply N` or a top-level `ply` field. The included state fixture records ply 12 of game `3f0b3534-292e-45f9-a861-a28646e0603e`.
+- A **completed game record** containing `header` and `moves` analyzes the position after each played ply. It uses the UUID in `header.site.gameid` and replays the recorded placements, steps, and captures. The position after a move ending the game on the board is skipped. A timeout, resignation, agreed draw, or abandonment leaves the position after the last played ply eligible.
 
-The generator tries all three targets by default. Use `--target uwi2` to focus on one and repeat the flag to select several. `--search-time` limits each Sharp search. `--engine-timeout` and `--verify-time` are the per-process wall-clock cutoffs. `--target-time` and `--max-positions` limit the total work per target. Use `--seed` to vary the order in which edits are tried.
+Both formats support standard, Endless Endgame, and free setup with standard material limits. Ply 1 is the first move of play. Placement turns do not count. Silver-to-move positions are reflected across the horizontal midline and have their colors swapped. Every puzzle starts with Gold to play and fresh repetition history.
+
+The generator tries all three targets by default. Use `--target uwi2` to focus on one and repeat the flag to select several. `--search-time` limits each Sharp search. `--engine-timeout` and `--verify-time` are the per-process wall-clock cutoffs. `--target-time` and `--max-positions` limit the total work per target and source position. Use `--seed` to vary the order in which edits are tried.
 
 ## Puzzle targets
 
@@ -53,7 +57,7 @@ The wrapper runs `sharp2015 analyze` with a depth in steps and a time limit. The
 
 For each verified target, the terminal lists the target, its initial position, and the key. The generator also saves two files per target in `puzzles/` by default. Use `--output-dir` to set the destination.
 
-Files are named `yyyy-mm-dd-uwi<N>-<ply>-<gid>.<ext>`, using the local generation date, target, completed source ply, and Abstract Play game UUID.
+Files are named `yyyy-mm-dd-uwi<N>-<ply>-<gid>.<ext>`, using the local date when the script starts, the target, the completed source ply, and the Abstract Play game UUID.
 
 - The `.txt` file contains the initial position, an ASCII board, and the simplified solution tree. The board uses `.` for an empty square and `x` for an empty trap, with one space between files. The tree lists the key, each distinct maximum-delay Silver reply, and its unique Gold continuation. The tree ends at ply 3.
 - The `.json` file contains a playable Abstract Play state. Paste it into the playground's game-state import field. The JSON uses free setup with setup already complete, so Gold starts with a full four-step turn.

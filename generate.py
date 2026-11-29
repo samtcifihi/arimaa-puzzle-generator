@@ -1,9 +1,9 @@
-"""Generate verified Arimaa puzzles from an Abstract Play state export."""
+"""Generate verified Arimaa puzzles from an Abstract Play position or game record."""
 
 import argparse
 from collections import Counter
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 import json
 import math
 from pathlib import Path
@@ -20,6 +20,9 @@ TRAPS = {"c3", "f3", "c6", "f6"}
 CAPACITY = dict(zip("EMHDCR", (1, 1, 2, 2, 2, 8)))
 PIECE_BIAS = dict.fromkeys("EMHDCRemhdcr", 1)
 TARGETS = {"uwi2": 3, "uwi3": 5, "uwi4": 7}
+AP_ARIMAA_VERSION = "20251223"
+OFF_BOARD_MOVES = {"resign", "timeout", "draw", "abandoned"}
+OFF_BOARD_RESULTS = {"resigned", "timeout", "drawagreed", "gameabandoned"}
 
 
 def neighbours(square):
@@ -55,8 +58,16 @@ class SourcePosition:
     game_id: UUID
 
 
-def load_position(path, game_id=None, source_ply=None):
-    state = json.loads(path.read_text(encoding="utf-8-sig"))
+def source_position(cells, player, version, timestamp, ply, game_id):
+    board = "".join(cells)
+    if player == 2:
+        board = "".join(board[row:row + 8].swapcase() for row in range(56, -1, -8))
+    if not valid_board(board):
+        raise ValueError("Expected a legal live board with standard material limits.")
+    return SourcePosition(board, version, timestamp, ply, game_id)
+
+
+def load_state_position(state, game_id=None, source_ply=None):
     if (state["game"] != "arimaa" or state["numplayers"] != 2
             or set(state["variants"]) - {"eee", "free"}):
         raise ValueError("Expected two-player Arimaa with standard, Endless Endgame, or free setup.")
@@ -71,15 +82,9 @@ def load_position(path, game_id=None, source_ply=None):
     for square, (piece, owner) in encoded["value"]:
         if piece not in CAPACITY or owner not in (1, 2) or square not in INDEX:
             raise ValueError(f"Invalid placement at {square}.")
-        if last["currplayer"] == 2:
-            square = f"{square[0]}{9 - int(square[1])}"
-            owner = 3 - owner
         if cells[INDEX[square]] != ".":
             raise ValueError(f"Duplicate placement at {square}.")
         cells[INDEX[square]] = piece if owner == 1 else piece.lower()
-    board = "".join(cells)
-    if not valid_board(board):
-        raise ValueError("Expected a legal live board with standard material limits.")
     if game_id is None:
         value = state.get("gid")
         if value is None:
@@ -92,7 +97,89 @@ def load_position(path, game_id=None, source_ply=None):
         source_ply = state.get("ply", max(0, len(stack) - 1 - setup_plies))
         if type(source_ply) is not int or source_ply < 0:
             raise ValueError("Expected a nonnegative source ply.")
-    return SourcePosition(board, last["_version"], last["_timestamp"], source_ply, game_id)
+    return source_position(cells, last["currplayer"], last["_version"],
+                           last["_timestamp"], source_ply, game_id)
+
+
+def record_starting_board(placements_text):
+    cells = ["."] * 64
+    if placements_text:
+        for token in placements_text.split(","):
+            token = token.strip()
+            piece, square = token[:1], token[1:]
+            if piece.upper() not in CAPACITY or square not in INDEX or cells[INDEX[square]] != ".":
+                raise ValueError(f"Invalid starting placement {token!r}.")
+            cells[INDEX[square]] = piece
+    return cells
+
+
+def replay_record_turn(cells, results, player, setup):
+    played = False
+    for effect in results:
+        kind = effect["type"]
+        if kind == "roll":
+            raise ValueError("Dicey Moves records are unsupported.")
+        if kind == "place":
+            slot = INDEX[effect["where"]]
+            piece = effect["what"].upper()
+            if not setup or cells[slot] != "." or piece not in CAPACITY:
+                raise ValueError("Invalid placement result.")
+            cells[slot] = piece if player == 1 else piece.lower()
+            played = True
+        elif kind == "move":
+            origin, destination = INDEX[effect["from"]], INDEX[effect["to"]]
+            if setup or cells[origin] == "." or cells[destination] != ".":
+                raise ValueError("Invalid movement result.")
+            cells[destination], cells[origin] = cells[origin], "."
+            played = True
+        elif kind == "destroy":
+            slot = INDEX[effect["where"]]
+            if cells[slot] == ".":
+                raise ValueError("Capture result names an empty square.")
+            cells[slot] = "."
+    if not played:
+        raise ValueError("Missing recorded placements or movement steps.")
+
+
+def load_record_positions(record, game_id=None):
+    header = record["header"]
+    game = header["game"]
+    if (game["name"].casefold() != "arimaa"
+            or header.get("turn-model", "sequential") != "sequential"):
+        raise ValueError("Expected a sequential Abstract Play Arimaa game record.")
+    if {"dicey", "dicey moves"} & {name.casefold() for name in game.get("variants", [])}:
+        raise ValueError("Dicey Moves records are unsupported.")
+    if game_id is None:
+        value = header.get("site", {}).get("gameid")
+        if value is None:
+            raise ValueError("The record has no game UUID. Supply --game-id.")
+        if not isinstance(value, str):
+            raise ValueError("Expected the record's site.gameid to be an Abstract Play game UUID string.")
+        game_id = UUID(value)
+
+    starting_position = header.get("startingPosition", "")
+    cells = record_starting_board(starting_position)
+    setup_turns = 0 if starting_position else 2
+    timestamp = header.get("date-start") or datetime.now().astimezone().isoformat()
+    turns = [slot for round_moves in record["moves"] for slot in round_moves if slot is not None]
+    positions = []
+    player = 1
+    # A completed record's final entry either reaches a terminal board or is
+    # an off-board action. In the latter case the last played board is retained.
+    for index, turn in enumerate(turns[:-1]):
+        move, results = (turn, []) if isinstance(turn, str) else (turn["move"], turn.get("result", []))
+        if move in OFF_BOARD_MOVES or any(effect["type"] in OFF_BOARD_RESULTS for effect in results):
+            raise ValueError("An off-board ending must be the final entry in the record.")
+        try:
+            replay_record_turn(cells, results, player, index < setup_turns)
+            player = 3 - player
+            if index >= setup_turns:
+                ply = index + 1 - setup_turns
+                positions.append(source_position(cells, player, AP_ARIMAA_VERSION,
+                                                 timestamp, ply, game_id))
+        except (KeyError, ValueError) as error:
+            raise ValueError(f"Could not replay record turn {index + 1}: {error}") from error
+    return positions
 
 
 def placements(board, side=None):
@@ -386,7 +473,7 @@ def nonnegative_ply(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("position", type=Path, help="Abstract Play state JSON")
+    parser.add_argument("position", type=Path, help="Abstract Play state or game record JSON")
     parser.add_argument("--game-id", type=UUID, help="source Abstract Play game UUID")
     parser.add_argument("--source-ply", type=nonnegative_ply, help="source ply for a trimmed export")
     parser.add_argument("--sharp", default="sharp2015", help="path to the Sharp2015 executable")
@@ -406,19 +493,34 @@ def main():
     args = parser.parse_args()
 
     try:
-        source = load_position(args.position, args.game_id, args.source_ply)
         run_date = date.today().isoformat()
+        document = json.loads(args.position.read_text(encoding="utf-8-sig"))
+        game_record = "header" in document and "moves" in document
+        if game_record:
+            if args.source_ply is not None:
+                raise ValueError("--source-ply applies to a single position export.")
+            sources = load_record_positions(document, args.game_id)
+            if not sources:
+                print("No playable positions after a ply in this record.", flush=True)
+        else:
+            sources = [load_state_position(document, args.game_id, args.source_ply)]
+
+        targets = dict.fromkeys(args.target or TARGETS)
         with TemporaryDirectory() as temp:
-            for target in dict.fromkeys(args.target or TARGETS):
-                search = Search(args, TARGETS[target], Path(temp) / "position.moves")
-                result = generate(source.board, search, random.Random(args.seed))
-                if result is None:
-                    detail = "no original move verified at the target length" if not search.seeds else (
-                        f"{len(search.positions)} positions tried"
-                    )
-                    print(f"{target}: no puzzle verified ({detail})", flush=True)
-                else:
-                    write_puzzle(args.output_dir, target, *result, source, run_date)
+            moves_file = Path(temp) / "position.moves"
+            for source in sources:
+                if game_record:
+                    print(f"Ply {source.ply}", flush=True)
+                for target in targets:
+                    search = Search(args, TARGETS[target], moves_file)
+                    result = generate(source.board, search, random.Random(args.seed))
+                    if result is None:
+                        detail = "no original move verified at the target length" if not search.seeds else (
+                            f"{len(search.positions)} positions tried"
+                        )
+                        print(f"{target}: no puzzle verified ({detail})", flush=True)
+                    else:
+                        write_puzzle(args.output_dir, target, *result, source, run_date)
     except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as error:
         parser.exit(1, f"Error: {error}\n")
 
