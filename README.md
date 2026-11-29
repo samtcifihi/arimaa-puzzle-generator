@@ -110,4 +110,4 @@ The initial puzzle position is a space-separated list of the form `<piece-type><
 
 ## Using Sharp2015
 
-It uses the [Arimaa Engine Interface protocol](https://arimaa.janzert.com/aei/aei-protocol.html), started by running `sharp2015.exe aei`
+It can use the [Arimaa Engine Interface protocol](https://arimaa.janzert.com/aei/aei-protocol.html), started by running `sharp2015.exe aei`, but it sounds like `sharp2015.exe analyze` may be a better fit for this project.
