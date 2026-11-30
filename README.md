@@ -4,7 +4,7 @@ A Python wrapper that uses [Sharp2015](https://github.com/lightvector/arimaashar
 
 ## Run the generator
 
-Use Python 3.9 or later. The build script below fetches the [Sharp2015 fork branch with the GCC build fixes](https://github.com/samtcifihi/arimaasharp/tree/modern-gcc-2026-11-29) and builds both `sharp2015` and `arimaa-verify` in the generator directory. It needs Git, Bash, and GCC, and runs on Linux or in Windows Subsystem for Linux (WSL).
+Use Python 3.9 or later. The build script below fetches the [Sharp2015 fork branch with the GCC build fixes and analysis cache](https://github.com/samtcifihi/arimaasharp/tree/analysis-cache-2026-11-29) and builds both `sharp2015` and `arimaa-verify` in the generator directory. It needs Git, Bash, and GCC, and runs on Linux or in Windows Subsystem for Linux (WSL).
 
 ### Windows setup
 
@@ -75,11 +75,13 @@ Every accepted edit in the uniqueness search has the exact target win length und
 
 The wrapper runs `sharp2015 analyze` with a depth in steps and a time limit. The command can also exclude moves by resulting position via `-exclude`, which is useful for investigating alternative keys. A Sharp search returns a candidate evaluation and line. The companion verifier enumerates legal end-of-turn positions and checks bounded optimal play across all relevant replies. It uses Sharp's board and move-generation code. Only fully verified results are exported. A cutoff may leave a target unresolved even when a puzzle exists.
 
+The generator reuses completed Sharp screens for the same board and depth, and completed verifier responses for the same request. The bundled Sharp build also shares a file of static evaluations across its subprocesses. Use `--sharp-cache FILE` to keep that file across generator runs. The file is about 4 MiB. Older Sharp builds still work with `--sharp` and use the generator's in-memory result caches.
+
 ## Output
 
 For each verified target, the terminal lists the target, its initial position, and the key. The generator also saves two files per target in `puzzles/` by default. Use `--output-dir` to set the destination.
 
-If a target produces no puzzle, the notice identifies the check that failed and any wall-clock cutoff reached. A possible Sharp2015 `--search-time` cutoff is inferred from its reported search depth and elapsed time.
+If a target produces no puzzle, the notice identifies the check that failed and any wall-clock cutoff reached. The bundled Sharp2015 reports when its search was interrupted. For older Sharp builds, the generator infers a possible `--search-time` cutoff from search depth and elapsed time.
 
 Files are named `yyyy-mm-dd-uwi<N>-<ply>-<gid>.<ext>`, using the local date when the script starts, the target, the completed source ply, and the Abstract Play game UUID.
 

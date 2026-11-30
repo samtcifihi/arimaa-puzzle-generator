@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 import json
 import math
@@ -11,6 +11,7 @@ import random
 import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic
+from typing import Optional
 from uuid import UUID
 
 
@@ -251,11 +252,20 @@ class Assessment:
         return self.keys == 1 and bool(self.replies) and self.score == (0, 0)
 
 
+@dataclass
+class SearchCaches:
+    sharp_path: Path
+    sharp_supported: Optional[bool] = None
+    screens: dict = field(default_factory=dict)
+    verifier: dict = field(default_factory=dict)
+
+
 class Search:
-    def __init__(self, args, plies, moves_file):
+    def __init__(self, args, plies, moves_file, caches):
         self.args = args
         self.plies = plies
         self.moves_file = moves_file
+        self.caches = caches
         self.deadline = monotonic() + args.target_time if args.target_time else math.inf
         self.positions = set()
         self.cache = {}
@@ -297,6 +307,18 @@ class Search:
 
     def sharp_candidate(self, board):
         depth_limit = 4 * self.plies
+        identifier = (board, depth_limit)
+        if identifier in self.caches.screens:
+            return self.caches.screens[identifier]
+
+        if self.caches.sharp_supported is None:
+            help_text = self.run([self.args.sharp, "analyze", "-help"], "engine_timeout")
+            if help_text is None:
+                return False
+            self.caches.sharp_supported = "-analysiscache FILE" in help_text
+            if self.args.sharp_cache is not None and not self.caches.sharp_supported:
+                raise RuntimeError("--sharp-cache requires a Sharp2015 build with -analysiscache")
+
         self.moves_file.write_text(
             f"1g {placements(board, True)}\n1s {placements(board, False)}\n2g\n",
             encoding="ascii",
@@ -308,28 +330,46 @@ class Search:
         ]
         if self.args.search_time:
             command.extend(["-t", str(self.args.search_time)])
+        if self.caches.sharp_supported:
+            command.extend(["-analysiscache", str(self.caches.sharp_path)])
         output = self.run(command, "engine_timeout")
         if output is None:
             return False
-        for line in output.splitlines():
+        lines = output.splitlines()
+        interrupted = "Analysis interrupted" in lines
+        for line in lines:
             columns = line.split("\t", 6)
             if len(columns) == 7 and columns[1].lstrip("-").isdigit():
                 score = int(columns[1])
-                if score == 1_000_000 - depth_limit:
-                    return True
-                # Sharp reports depth and elapsed search time, but no stop reason.
-                if (self.args.search_time and abs(score) < 990_000
-                        and float(columns[0]) < depth_limit and float(columns[5]) >= self.args.search_time):
+                depth = float(columns[0])
+                candidate = score == 1_000_000 - depth_limit
+                # Older Sharp builds only report depth and elapsed search time.
+                inferred_timeout = (not self.caches.sharp_supported and abs(score) < 990_000
+                                    and float(columns[5]) >= self.args.search_time)
+                if self.args.search_time and depth < depth_limit and (interrupted or inferred_timeout):
                     self.sharp_search_time_reached = True
-                return False
+                if not interrupted and (depth >= depth_limit or
+                                        (self.caches.sharp_supported and abs(score) >= 990_000)):
+                    self.caches.screens[identifier] = candidate
+                return candidate
         raise RuntimeError("Sharp's analyze command did not return a search summary.")
+
+    def verify(self, board, *options, stdin=None):
+        command = (self.args.verifier, board, str(self.plies), *options)
+        identifier = (command, stdin)
+        if identifier not in self.caches.verifier:
+            output = self.run(command, "verify_time", stdin)
+            if output is None:
+                return None
+            self.caches.verifier[identifier] = output
+        return self.caches.verifier[identifier]
 
     def find_seeds(self, board):
         if not self.can_continue():
             return
         self.original = board
         self.positions.add(board)
-        output = self.run([self.args.verifier, board, str(self.plies), "seed"], "verify_time")
+        output = self.verify(board, "seed")
         if output is None or output.strip() == "miss":
             return
         seeds = []
@@ -350,27 +390,28 @@ class Search:
         if board not in self.positions and not self.can_continue():
             return None
         self.positions.add(board)
+        if screen and not self.sharp_candidate(board):
+            return None
+        if locked_key is None:
+            output = self.verify(board, "eligible", self.original, stdin=self.seed_input)
+        else:
+            output = self.verify(board, "locked", locked_key)
+        if output is None:
+            return None
+
         result = None
-        if not screen or self.sharp_candidate(board):
-            command = [self.args.verifier, board, str(self.plies)]
-            if locked_key is None:
-                command.extend(["eligible", self.original])
-                output = self.run(command, "verify_time", self.seed_input)
-            else:
-                command.extend(["locked", locked_key])
-                output = self.run(command, "verify_time")
-            if output is not None and output.strip() != "miss":
-                header, *branches = output.splitlines()
-                label, count, key = header.split("\t")
-                if label != "keys" or int(count) < 1:
-                    raise RuntimeError("Invalid verifier response.")
-                replies = []
-                for branch in branches:
-                    label, alternatives, silver, gold = branch.split("\t")
-                    if label != "reply" or int(alternatives) < 1:
-                        raise RuntimeError("Invalid verifier reply.")
-                    replies.append(Reply(int(alternatives), silver, gold))
-                result = Assessment(int(count), key, tuple(replies))
+        if output.strip() != "miss":
+            header, *branches = output.splitlines()
+            label, count, key = header.split("\t")
+            if label != "keys" or int(count) < 1:
+                raise RuntimeError("Invalid verifier response.")
+            replies = []
+            for branch in branches:
+                label, alternatives, silver, gold = branch.split("\t")
+                if label != "reply" or int(alternatives) < 1:
+                    raise RuntimeError("Invalid verifier reply.")
+                replies.append(Reply(int(alternatives), silver, gold))
+            result = Assessment(int(count), key, tuple(replies))
         self.cache[identifier] = result
         return result
 
@@ -531,6 +572,8 @@ def main():
     parser.add_argument("--source-ply", type=nonnegative_ply,
                         help="analyze only this completed ply of a game record, or label a position export")
     parser.add_argument("--sharp", default="sharp2015", help="path to the Sharp2015 executable")
+    parser.add_argument("--sharp-cache", type=Path,
+                        help="file for reusing Sharp static evaluations across generator runs")
     parser.add_argument("--verifier", default=str(Path(__file__).with_name("arimaa-verify").resolve()))
     parser.add_argument("--output-dir", type=Path, default=Path("puzzles"))
     parser.add_argument("--target", choices=TARGETS, action="append", help="repeat to select targets")
@@ -561,11 +604,13 @@ def main():
         targets = dict.fromkeys(args.target or TARGETS)
         with TemporaryDirectory() as temp:
             moves_file = Path(temp) / "position.moves"
+            cache_path = args.sharp_cache.resolve() if args.sharp_cache else Path(temp) / "sharp.cache"
+            caches = SearchCaches(cache_path)
             for source in sources:
                 if game_record:
                     print(f"Ply {source.ply}", flush=True)
                 for target in targets:
-                    search = Search(args, TARGETS[target], moves_file)
+                    search = Search(args, TARGETS[target], moves_file, caches)
                     result = generate(source.board, search, random.Random(args.seed))
                     if result is None:
                         print(f"{target}: no puzzle verified ({search.failure_details()})", flush=True)

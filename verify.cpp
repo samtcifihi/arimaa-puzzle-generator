@@ -8,7 +8,9 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -18,9 +20,11 @@ struct Position {
     std::array<uint64_t, 12> pieces;
     int player;
     int step;
+    int material;
 
     explicit Position(const Board& board)
-        : hash(board.sitCurrentHash), player(board.player), step(board.step) {
+        : hash(board.sitCurrentHash), player(board.player), step(board.step),
+          material(board.pieceCounts[GOLD][0] + board.pieceCounts[SILV][0]) {
         size_t index = 0;
         for (pla_t side : {GOLD, SILV})
             for (piece_t piece = RAB; piece <= ELE; ++piece)
@@ -39,6 +43,44 @@ struct PositionHash {
 
 using Seen = std::unordered_set<Position, PositionHash>;
 using History = std::vector<Position>;
+
+struct WinQuery {
+    Position position;
+    int plies;
+    History repetitions;
+
+    WinQuery(const Board& board, const History& history, int plies)
+        : position(board), plies(plies) {
+        // Only keep earlier boards that could occur for a third time. Sides
+        // alternate, captures cannot be undone, and the zero-ply Silver
+        // immobilization check can look one turn past the requested horizon.
+        for (const auto& earlier : history) {
+            if (earlier.material != position.material)
+                continue;
+            const int first = earlier.player == position.player ? 2 : 1;
+            const int future = 1 + (plies + 1 - first) / 2;
+            if (future >= 2 || std::count(history.begin(), history.end(), earlier) >= 2)
+                repetitions.push_back(earlier);
+        }
+    }
+
+    bool operator==(const WinQuery& other) const {
+        return plies == other.plies && position == other.position &&
+            repetitions == other.repetitions;
+    }
+};
+
+struct WinQueryHash {
+    size_t operator()(const WinQuery& query) const {
+        size_t hash = query.position.hash ^ query.plies;
+        for (const auto& position : query.repetitions)
+            hash ^= position.hash + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        return hash;
+    }
+};
+
+using WinCache = std::unordered_map<WinQuery, bool, WinQueryHash>;
+constexpr size_t MAX_WIN_CACHE_ENTRIES = 65536;
 
 // Visit each distinct legal end-of-turn position. Atomic pushes and pulls have
 // no pending action, so the same intermediate board and step can be merged.
@@ -104,7 +146,7 @@ bool has_immediate_goal(const Board& board) {
 
 // Bounded minimax. Unknown results are handled by the caller's process timeout.
 // A player with only third-repetition moves is immobilized.
-bool gold_wins(Board& board, History& history, int plies) {
+bool gold_wins(Board& board, History& history, int plies, WinCache& cache) {
     const pla_t winner = board.getWinner();
     if (winner != NPLA)
         return winner == GOLD;
@@ -124,20 +166,26 @@ bool gold_wins(Board& board, History& history, int plies) {
         return !any;
     }
 
-    if (has_immediate_goal(board))
-        return gold;
+    WinQuery query(board, history, plies);
+    const auto cached = cache.find(query);
+    if (cached != cache.end())
+        return cached->second;
 
-    bool any = false;
-    const bool stopped = visit_turns(board, history,
-        [&](Board& next, move_t, const Position& pos) {
-            history.push_back(pos);
-            bool win = gold_wins(next, history, plies - 1);
-            history.pop_back();
-            return win == gold;
-        }, any);
-    if (!any)
-        return !gold;
-    return stopped == gold;
+    bool win = gold;
+    if (!has_immediate_goal(board)) {
+        bool any = false;
+        const bool stopped = visit_turns(board, history,
+            [&](Board& next, move_t, const Position& pos) {
+                history.push_back(pos);
+                const bool child_wins = gold_wins(next, history, plies - 1, cache);
+                history.pop_back();
+                return child_wins == gold;
+            }, any);
+        win = any ? stopped == gold : !gold;
+    }
+    if (cache.size() < MAX_WIN_CACHE_ENTRIES)
+        cache.emplace(std::move(query), win);
+    return win;
 }
 
 struct Moves {
@@ -145,15 +193,15 @@ struct Moves {
     move_t first = ERRMOVE;
 };
 
-Moves winning_moves(Board& board, History& history, int plies,
+Moves winning_moves(Board& board, History& history, int plies, WinCache& cache,
                     Seen* positions = nullptr, bool* too_fast = nullptr) {
     Moves wins;
     bool any = false;
     visit_turns(board, history, [&](Board& next, move_t move, const Position& pos) {
         history.push_back(pos);
-        if (gold_wins(next, history, plies - 1)) {
+        if (gold_wins(next, history, plies - 1, cache)) {
             if (too_fast != nullptr)
-                *too_fast = gold_wins(next, history, plies - 2);
+                *too_fast = gold_wins(next, history, plies - 2, cache);
             if (wins.count++ == 0)
                 wins.first = move;
             if (positions != nullptr)
@@ -191,14 +239,14 @@ move_t matching_key(const Board& board, const Seen& wins, const std::string& loc
     return ERRMOVE;
 }
 
-void find_seeds(Board& board, History& history, int plies) {
+void find_seeds(Board& board, History& history, int plies, WinCache& cache) {
     const Board root = board;
     bool any = false;
     bool faster = false;
     visit_turns(board, history, [&](Board& next, move_t move, const Position& pos) {
         history.push_back(pos);
-        if (gold_wins(next, history, plies - 1)) {
-            if (gold_wins(next, history, plies - 2))
+        if (gold_wins(next, history, plies - 1, cache)) {
+            if (gold_wins(next, history, plies - 2, cache))
                 faster = true;
             else
                 std::cout << "seed\t" << notation(root, move) << '\n';
@@ -283,14 +331,15 @@ int main(int argc, char** argv) {
 
     const int plies = depth.front() - '0';
     History history{Position(board)};
+    WinCache cache;
     if (mode == "seed") {
-        find_seeds(board, history, plies);
+        find_seeds(board, history, plies, cache);
         return EXIT_SUCCESS;
     }
 
     Seen positions;
     bool too_fast = false;
-    const Moves keys = winning_moves(board, history, plies, &positions, &too_fast);
+    const Moves keys = winning_moves(board, history, plies, cache, &positions, &too_fast);
     move_t key = ERRMOVE;
     if (!too_fast && keys.count != 0) {
         if (mode == "eligible") {
@@ -317,8 +366,8 @@ int main(int argc, char** argv) {
     bool any = false;
     visit_turns(after_key, history, [&](Board& reply, move_t move, const Position& pos) {
         history.push_back(pos);
-        if (!gold_wins(reply, history, plies - 3)) {
-            auto continuations = winning_moves(reply, history, plies - 2);
+        if (!gold_wins(reply, history, plies - 3, cache)) {
+            auto continuations = winning_moves(reply, history, plies - 2, cache);
             history.pop_back();
             // The root verification already established that every reply loses in time.
             std::cout << "reply\t" << continuations.count << '\t'

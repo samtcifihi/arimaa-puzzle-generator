@@ -7,7 +7,7 @@ trap 'rm -rf -- "$work"' EXIT
 sharp="$work/arimaasharp"
 
 echo 'Fetching Sharp2015 source...'
-git clone --quiet --depth 1 --branch modern-gcc-2026-11-29 \
+git clone --quiet --depth 1 --branch analysis-cache-2026-11-29 \
     https://github.com/samtcifihi/arimaasharp.git "$sharp"
 
 echo 'Building Sharp2015...'
